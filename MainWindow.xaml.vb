@@ -13,6 +13,7 @@ Imports System.Windows.Interop
 Imports System.Windows.Media.Effects
 Imports System.Windows.Threading
 Imports Microsoft.Win32
+Imports Microsoft.Win32.SafeHandles
 Imports WinForms = System.Windows.Forms
 'start
 Class MainWindow
@@ -137,6 +138,50 @@ Class MainWindow
         SelectingOptionalComponents
     End Enum
 
+    Private Enum RestartManagerApplicationType As Integer
+        Unknown = 0
+        MainWindow = 1
+        OtherWindow = 2
+        Service = 3
+        Explorer = 4
+        Console = 5
+        Critical = 1000
+    End Enum
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure NativeFileTime
+        Public LowDateTime As UInteger
+        Public HighDateTime As UInteger
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure RestartManagerUniqueProcess
+        Public ProcessId As UInteger
+        Public StartTime As NativeFileTime
+    End Structure
+
+    <StructLayout(LayoutKind.Sequential, CharSet:=CharSet.Unicode)>
+    Private Structure RestartManagerProcessInfo
+        Public Process As RestartManagerUniqueProcess
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=256)>
+        Public ApplicationName As String
+        <MarshalAs(UnmanagedType.ByValTStr, SizeConst:=64)>
+        Public ServiceShortName As String
+        Public ApplicationType As RestartManagerApplicationType
+        Public ApplicationStatus As UInteger
+        Public TerminalServicesSessionId As UInteger
+        <MarshalAs(UnmanagedType.Bool)>
+        Public Restartable As Boolean
+    End Structure
+
+    Private Class MountLockingProcess
+        Public Property ProcessId As Integer
+        Public Property ProcessName As String
+        Public Property ApplicationName As String
+        Public Property StartTimeFileTime As Long
+        Public Property IsServiceOrCritical As Boolean
+    End Class
+
     ' Timing constants for UI operations
     Private Const ProgressResetDelayMs As Integer = 1000
     Private Const MonitoringPollIntervalMs As Integer = 500
@@ -144,6 +189,19 @@ Class MainWindow
     Private Const MonitorCancellationTimeoutMs As Integer = 2000
     Private Const SuccessDisplayDelayMs As Integer = 3000
     Private Const ProgressUpdateThresholdBytes As Long = 1048576
+    Private Const MinWinPeWorkspaceFreeBytes As Long = 4L * 1024 * 1024 * 1024
+    Private Const ErrorMoreData As Integer = 234
+    Private Const ErrorSharingViolation As Integer = 32
+    Private Const ErrorLockViolation As Integer = 33
+    Private Const DeleteAccess As UInteger = &H10000UI
+    Private Const FileShareRead As UInteger = &H1UI
+    Private Const FileShareWrite As UInteger = &H2UI
+    Private Const FileShareDelete As UInteger = &H4UI
+    Private Const OpenExisting As UInteger = 3UI
+    Private Const FileFlagBackupSemantics As UInteger = &H2000000UI
+    Private Shared ReadOnly ProtectedMountLockProcessNames As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
+        "System", "Registry", "smss", "csrss", "wininit", "services", "lsass", "winlogon", "dwm", "fontdrvhost"
+    }
 
     Private Const DwmwaUseImmersiveDarkMode As Integer = 20
     Private Const MaxFat32PartitionBytes As Long = CLng(32) * 1024 * 1024 * 1024
@@ -773,7 +831,8 @@ Class MainWindow
                     Dim monitorTask = MonitorUnmountDirAsync(WinPeMountDirectory, _mountMonitorCts.Token)
 
                     ' Attempt unmount with discard
-                    Await RunDismSimpleAsync($" /Unmount-Image /MountDir:""{WinPeMountDirectory}"" /Discard")
+                    Dim unmountArguments = $"/Unmount-Image /MountDir:""{WinPeMountDirectory}"" /Discard"
+                    Await RunUnmountWithLockRecoveryAsync(WinPeMountDirectory, unmountArguments)
 
                     ' Cleanup mountpoints
                     Await RunDismSimpleAsync(" /Cleanup-Mountpoints")
@@ -1058,7 +1117,8 @@ Class MainWindow
                     _mountMonitorCts = New CancellationTokenSource()
                     Dim monitorTask = MonitorUnmountDirAsync(mountPath, _mountMonitorCts.Token)
 
-                    Await RunDismSimpleAsync($" /Unmount-Image /MountDir:""" & mountPath & """ /Discard")
+                    Dim unmountArguments = $"/Unmount-Image /MountDir:""{mountPath}"" /Discard"
+                    Await RunUnmountWithLockRecoveryAsync(mountPath, unmountArguments)
 
                     _mountMonitorCts.Cancel()
                     Try
@@ -1572,7 +1632,8 @@ Class MainWindow
                          "No = Cancel"
             Dim resp = MessageBox.Show(prompt, "Mount Directory Not Empty", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
             If resp = MessageBoxResult.Yes Then
-                Await RunDismSimpleAsync($" /Unmount-Image /MountDir:""" & mountPath & """ /Discard")
+                Dim unmountArguments = $"/Unmount-Image /MountDir:""{mountPath}"" /Discard"
+                Await RunUnmountWithLockRecoveryAsync(mountPath, unmountArguments)
                 Await RunDismSimpleAsync(" /Cleanup-Mountpoints")
                 If Not IsDirectoryEmpty(mountPath) Then
                     MessageBox.Show("Directory still not empty. Aborting mount.", "DISM", MessageBoxButton.OK, MessageBoxImage.Error)
@@ -1921,7 +1982,7 @@ Class MainWindow
         _mountMonitorCts = New CancellationTokenSource()
         Dim monitorTask = MonitorUnmountDirAsync(mountPath, _mountMonitorCts.Token)
 
-        Dim result = Await RunDismSimpleAsync(unmountArgs)
+        Dim result = Await RunUnmountWithLockRecoveryAsync(mountPath, unmountArgs)
 
         ' Stop monitoring
         _mountMonitorCts.Cancel()
@@ -2257,6 +2318,229 @@ Class MainWindow
         End Try
     End Function
 
+    Private Async Function RunUnmountWithLockRecoveryAsync(mountPath As String, unmountArguments As String) As Task(Of (ExitCode As Integer, StdOut As String, StdErr As String))
+        Dim result = Await RunDismSimpleAsync(unmountArguments)
+        If result.ExitCode = 0 Then
+            Return result
+        End If
+
+        Await RunDismSimpleAsync("/Cleanup-Mountpoints")
+        If Not Directory.Exists(mountPath) OrElse IsDirectoryEmpty(mountPath) Then
+            Return (0, result.StdOut, result.StdErr)
+        End If
+
+        result = Await RunDismSimpleAsync(unmountArguments)
+        If result.ExitCode = 0 Then
+            Return result
+        End If
+
+        Dim releasedLocks = Await TryReleaseMountLockingProcessesAsync(mountPath)
+        If Not releasedLocks Then
+            Return result
+        End If
+
+        Return Await RunDismSimpleAsync(unmountArguments)
+    End Function
+
+    Private Async Function TryReleaseMountLockingProcessesAsync(mountPath As String) As Task(Of Boolean)
+        UpdateWinPEStatus("Checking for processes using the mount folder...", mountPath, displayAsCreation:=False)
+        Dim lockingProcesses = Await Task.Run(Function() FindMountLockingProcesses(mountPath))
+        If lockingProcesses.Count = 0 Then
+            Return False
+        End If
+
+        Dim eligible As New List(Of MountLockingProcess)()
+        Dim skippedCount As Integer = 0
+        For Each lockingProcess In lockingProcesses.GroupBy(Function(item) item.ProcessId).Select(Function(group) group.First())
+            If CanTerminateMountLockingProcess(lockingProcess) Then
+                eligible.Add(lockingProcess)
+            Else
+                skippedCount += 1
+            End If
+        Next
+
+        If eligible.Count = 0 Then
+            MessageBox.Show("Windows identified processes using the mount, but they are system services, protected processes, or are no longer running. DISM Lab will not terminate them.",
+                            "Mount Folder In Use", MessageBoxButton.OK, MessageBoxImage.Warning)
+            Return False
+        End If
+
+        Dim processLines = eligible.Take(12).Select(Function(item) $"{item.ProcessName} (PID {item.ProcessId})").ToList()
+        If eligible.Count > processLines.Count Then
+            processLines.Add($"...and {eligible.Count - processLines.Count} more")
+        End If
+
+        Dim skippedText = If(skippedCount > 0, $"{Environment.NewLine}{skippedCount} protected or service process(es) will not be stopped.", String.Empty)
+        Dim prompt = $"The following processes are preventing DISM from releasing:{Environment.NewLine}{mountPath}{Environment.NewLine}{Environment.NewLine}" &
+                     String.Join(Environment.NewLine, processLines) &
+                     $"{Environment.NewLine}{Environment.NewLine}Stop these processes and retry the unmount? Unsaved work in them may be lost.{skippedText}"
+        If MessageBox.Show(prompt, "Recover Stuck DISM Mount", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) <> MessageBoxResult.Yes Then
+            Return False
+        End If
+
+        Dim stoppedCount As Integer = 0
+        Dim failures As New List(Of String)()
+        For Each lockingProcess In eligible
+            Try
+                Using lockingProcessInstance As Process = Diagnostics.Process.GetProcessById(lockingProcess.ProcessId)
+                    If lockingProcessInstance.StartTime.ToUniversalTime().ToFileTimeUtc() <> lockingProcess.StartTimeFileTime Then
+                        Continue For
+                    End If
+
+                    lockingProcessInstance.Kill()
+                    Dim exitedTask = lockingProcessInstance.WaitForExitAsync()
+                    Await Task.WhenAny(exitedTask, Task.Delay(3000))
+                    If lockingProcessInstance.HasExited Then
+                        stoppedCount += 1
+                    Else
+                        failures.Add($"{lockingProcess.ProcessName} (PID {lockingProcess.ProcessId}) did not exit")
+                    End If
+                End Using
+            Catch ex As ArgumentException
+                stoppedCount += 1
+            Catch ex As Exception
+                failures.Add($"{lockingProcess.ProcessName} (PID {lockingProcess.ProcessId}): {ex.Message}")
+            End Try
+        Next
+
+        If failures.Count > 0 Then
+            MessageBox.Show("Some locking processes could not be stopped:" & Environment.NewLine & Environment.NewLine & String.Join(Environment.NewLine, failures),
+                            "Mount Recovery", MessageBoxButton.OK, MessageBoxImage.Warning)
+        End If
+
+        Return stoppedCount > 0
+    End Function
+
+    Private Shared Function CanTerminateMountLockingProcess(lockingProcess As MountLockingProcess) As Boolean
+        If lockingProcess Is Nothing OrElse lockingProcess.IsServiceOrCritical OrElse lockingProcess.ProcessId <= 4 OrElse lockingProcess.ProcessId = Environment.ProcessId Then
+            Return False
+        End If
+        If ProtectedMountLockProcessNames.Contains(lockingProcess.ProcessName) Then
+            Return False
+        End If
+
+        Try
+            Using lockingProcessInstance As Process = Diagnostics.Process.GetProcessById(lockingProcess.ProcessId)
+                Return lockingProcessInstance.StartTime.ToUniversalTime().ToFileTimeUtc() = lockingProcess.StartTimeFileTime
+            End Using
+        Catch
+            Return False
+        End Try
+    End Function
+
+    Private Shared Function FindMountLockingProcesses(mountPath As String) As List(Of MountLockingProcess)
+        Dim lockedResources = FindSharingLockedResources(mountPath)
+        If lockedResources.Count = 0 Then
+            Return New List(Of MountLockingProcess)()
+        End If
+
+        Dim sessionHandle As UInteger
+        Dim sessionKey As New StringBuilder(32)
+        If RmStartSession(sessionHandle, 0, sessionKey) <> 0 Then
+            Return New List(Of MountLockingProcess)()
+        End If
+
+        Try
+            Dim registeredAny As Boolean = False
+            Dim lockedFiles = lockedResources.Where(Function(path) File.Exists(path)).ToArray()
+            If lockedFiles.Length > 0 Then
+                registeredAny = RmRegisterResources(sessionHandle, CUInt(lockedFiles.Length), lockedFiles, 0, IntPtr.Zero, 0, IntPtr.Zero) = 0
+            End If
+
+            Dim lockedDirectories = lockedResources.Where(Function(path) Directory.Exists(path)).ToArray()
+            If lockedDirectories.Length > 0 Then
+                registeredAny = (RmRegisterResources(sessionHandle, CUInt(lockedDirectories.Length), lockedDirectories, 0, IntPtr.Zero, 0, IntPtr.Zero) = 0) OrElse registeredAny
+            End If
+            If Not registeredAny Then
+                Return New List(Of MountLockingProcess)()
+            End If
+
+            Dim processCountNeeded As UInteger
+            Dim processCount As UInteger
+            Dim rebootReasons As UInteger
+            Dim queryResult = RmGetListCount(sessionHandle, processCountNeeded, processCount, IntPtr.Zero, rebootReasons)
+            If queryResult = 0 AndAlso processCountNeeded = 0 Then
+                Return New List(Of MountLockingProcess)()
+            End If
+            If queryResult <> ErrorMoreData OrElse processCountNeeded = 0 Then
+                Return New List(Of MountLockingProcess)()
+            End If
+
+            Dim processInfo(CInt(processCountNeeded) - 1) As RestartManagerProcessInfo
+            processCount = processCountNeeded
+            queryResult = RmGetList(sessionHandle, processCountNeeded, processCount, processInfo, rebootReasons)
+            If queryResult <> 0 Then
+                Return New List(Of MountLockingProcess)()
+            End If
+
+            Dim processes As New List(Of MountLockingProcess)()
+            For index = 0 To CInt(processCount) - 1
+                Dim info = processInfo(index)
+                Dim processId = CInt(info.Process.ProcessId)
+                Dim processName = info.ApplicationName
+                Try
+                    Using lockingProcessInstance As Process = Diagnostics.Process.GetProcessById(processId)
+                        processName = lockingProcessInstance.ProcessName
+                    End Using
+                Catch
+                End Try
+
+                Dim startTime = (CLng(info.Process.StartTime.HighDateTime) << 32) Or CLng(info.Process.StartTime.LowDateTime)
+                processes.Add(New MountLockingProcess With {
+                    .ProcessId = processId,
+                    .ProcessName = If(String.IsNullOrWhiteSpace(processName), "Unknown", processName),
+                    .ApplicationName = info.ApplicationName,
+                    .StartTimeFileTime = startTime,
+                    .IsServiceOrCritical = info.ApplicationType = RestartManagerApplicationType.Service OrElse info.ApplicationType = RestartManagerApplicationType.Critical OrElse Not String.IsNullOrWhiteSpace(info.ServiceShortName)
+                })
+            Next
+            Return processes
+        Finally
+            RmEndSession(sessionHandle)
+        End Try
+    End Function
+
+    Private Shared Function FindSharingLockedResources(mountPath As String) As List(Of String)
+        Dim lockedResources As New List(Of String)()
+        If String.IsNullOrWhiteSpace(mountPath) OrElse Not Directory.Exists(mountPath) Then
+            Return lockedResources
+        End If
+
+        Dim resources As IEnumerable(Of String)
+        Try
+            Dim options As New System.IO.EnumerationOptions With {
+                .IgnoreInaccessible = True,
+                .RecurseSubdirectories = True,
+                .AttributesToSkip = FileAttributes.ReparsePoint
+            }
+            resources = {mountPath}.Concat(Directory.EnumerateFileSystemEntries(mountPath, "*", options))
+            For Each resource In resources
+                If IsSharingLocked(resource) Then
+                    lockedResources.Add(resource)
+                End If
+            Next
+        Catch ex As Exception
+            Debug.WriteLine("Unable to enumerate mount resources: " & ex.Message)
+        End Try
+        Return lockedResources
+    End Function
+
+    Private Shared Function IsSharingLocked(path As String) As Boolean
+        Using handle = CreateFile(path,
+                                  DeleteAccess,
+                                  FileShareRead Or FileShareWrite Or FileShareDelete,
+                                  IntPtr.Zero,
+                                  OpenExisting,
+                                  FileFlagBackupSemantics,
+                                  IntPtr.Zero)
+            If Not handle.IsInvalid Then
+                Return False
+            End If
+            Dim errorCode = Marshal.GetLastWin32Error()
+            Return errorCode = ErrorSharingViolation OrElse errorCode = ErrorLockViolation
+        End Using
+    End Function
+
     Private Async Function RunCommandAsync(fileName As String, arguments As String, Optional workingDirectory As String = Nothing) As Task(Of (ExitCode As Integer, StdOut As String, StdErr As String))
         EnterProcessBusyState()
         Try
@@ -2323,18 +2607,20 @@ Class MainWindow
             End If
         End If
 
-        For Each root In candidates
+        Dim matches As New List(Of String)()
+        For Each root In candidates.Distinct(StringComparer.OrdinalIgnoreCase)
             Try
-                Dim match = Directory.EnumerateFiles(root, "copype.cmd", SearchOption.AllDirectories).FirstOrDefault()
-                If Not String.IsNullOrEmpty(match) Then
-                    Return match
-                End If
+                Dim expectedPath = Path.Combine(root, "10", "Assessment and Deployment Kit", "Windows Preinstallation Environment", "copype.cmd")
+                If File.Exists(expectedPath) Then matches.Add(expectedPath)
+                matches.AddRange(Directory.EnumerateFiles(root, "copype.cmd", SearchOption.AllDirectories))
             Catch ex As Exception
                 Debug.WriteLine("copype search failed: " & ex.Message)
             End Try
         Next
 
-        Return Nothing
+        Return matches.Distinct(StringComparer.OrdinalIgnoreCase).
+            Where(Function(path) IsCopypeArchitectureAvailable(path, "amd64") OrElse IsCopypeArchitectureAvailable(path, "arm64")).
+            OrderByDescending(Function(path) File.GetLastWriteTimeUtc(path)).FirstOrDefault()
     End Function
 
     Private Function LocateDandISetEnv(copypeScriptPath As String) As String
@@ -2364,22 +2650,85 @@ Class MainWindow
     End Function
 
     Private Async Function ResetWinPeRootAsync() As Task(Of Boolean)
-        Return Await Task.Run(Function()
-                                  Try
-                                      If Directory.Exists(WinPeRootDirectory) Then
-                                          Directory.Delete(WinPeRootDirectory, True)
-                                      End If
-                                      Directory.CreateDirectory(AppStorageRoot)
-                                      Dim winPeParent = Path.GetDirectoryName(WinPeRootDirectory)
-                                      If Not String.IsNullOrEmpty(winPeParent) Then
-                                          Directory.CreateDirectory(winPeParent)
-                                      End If
-                                      Return True
-                                  Catch ex As Exception
-                                      Debug.WriteLine("Failed to reset WinPE workspace: " & ex.Message)
-                                      Return False
-                                  End Try
-                              End Function)
+        If Directory.Exists(WinPeRootDirectory) AndAlso Not Await DeleteDirectoryRobustAsync(WinPeRootDirectory) Then Return False
+
+        Try
+            Directory.CreateDirectory(AppStorageRoot)
+            Dim winPeParent = Path.GetDirectoryName(WinPeRootDirectory)
+            If Not String.IsNullOrEmpty(winPeParent) Then Directory.CreateDirectory(winPeParent)
+            Return Not Directory.Exists(WinPeRootDirectory)
+        Catch ex As Exception
+            Debug.WriteLine("Failed to reset WinPE workspace: " & ex.Message)
+            Return False
+        End Try
+    End Function
+
+    Private Function NormalizeWinPeOptionalComponents(components As IEnumerable(Of String)) As List(Of String)
+        Dim requested = New HashSet(Of String)(components.Where(Function(name) Not String.IsNullOrWhiteSpace(name)).Select(Function(name) name.Trim()), StringComparer.OrdinalIgnoreCase)
+        If requested.Contains("WinPE-DismCmdlets") Then requested.Add("WinPE-PowerShell")
+        If requested.Contains("WinPE-PowerShell") Then
+            requested.Add("WinPE-WMI")
+            requested.Add("WinPE-NetFX")
+            requested.Add("WinPE-Scripting")
+        End If
+        If requested.Contains("WinPE-StorageWMI") OrElse requested.Contains("WinPE-SecureStartup") Then requested.Add("WinPE-WMI")
+
+        Dim dependencyOrder = {"WinPE-WMI", "WinPE-NetFX", "WinPE-Scripting", "WinPE-PowerShell", "WinPE-DismCmdlets"}
+        Dim ordered As New List(Of String)()
+        For Each component In dependencyOrder
+            If requested.Remove(component) Then ordered.Add(component)
+        Next
+        ordered.AddRange(requested.OrderBy(Function(name) name, StringComparer.OrdinalIgnoreCase))
+        Return ordered
+    End Function
+
+    Private Function ValidateWinPeBuildInputs(copypePath As String, archToken As String, optionalComponents As IEnumerable(Of String)) As String
+        If String.IsNullOrWhiteSpace(copypePath) OrElse Not File.Exists(copypePath) Then Return "copype.cmd could not be found. Install or repair the Windows ADK WinPE Add-on."
+        If Not IsCopypeArchitectureAvailable(copypePath, archToken) Then Return $"The installed WinPE Add-on does not contain the {archToken} architecture."
+        If ContainsWhitespace(WinPeRootDirectory) Then Return $"The WinPE workspace path cannot contain spaces: {WinPeRootDirectory}"
+
+        Try
+            Dim root = Path.GetPathRoot(Path.GetFullPath(WinPeRootDirectory))
+            Dim drive = New DriveInfo(root)
+            If drive.AvailableFreeSpace < MinWinPeWorkspaceFreeBytes Then
+                Return $"At least {FormatBytes(MinWinPeWorkspaceFreeBytes)} of free space is required on {root}. Available: {FormatBytes(drive.AvailableFreeSpace)}."
+            End If
+        Catch ex As Exception
+            Return "The WinPE workspace drive could not be validated: " & ex.Message
+        End Try
+
+        If optionalComponents.Any() Then
+            Dim ocRoot = GetOptionalComponentsDirectory(copypePath, archToken)
+            If String.IsNullOrWhiteSpace(ocRoot) OrElse Not Directory.Exists(ocRoot) Then Return $"The optional-component folder is missing for {archToken}: {ocRoot}"
+            Dim missing = optionalComponents.Where(Function(name) Not File.Exists(Path.Combine(ocRoot, name & ".cab"))).ToList()
+            If missing.Count > 0 Then Return "The installed WinPE Add-on is missing required packages: " & String.Join(", ", missing)
+        End If
+        Return Nothing
+    End Function
+
+    Private Async Function PrepareWinPeWorkspaceAsync() As Task(Of Boolean)
+        If Directory.Exists(WinPeMountDirectory) AndAlso Not IsDirectoryEmpty(WinPeMountDirectory) Then
+            UpdateWinPEStatus("Recovering the previous WinPE mount...", displayAsCreation:=True)
+            Dim unmountArguments = $"/Unmount-Image /MountDir:""{WinPeMountDirectory}"" /Discard"
+            Await RunUnmountWithLockRecoveryAsync(WinPeMountDirectory, unmountArguments)
+        End If
+        Await RunDismSimpleAsync("/Cleanup-Mountpoints")
+        Await Task.Delay(500)
+        If Directory.Exists(WinPeMountDirectory) AndAlso Not IsDirectoryEmpty(WinPeMountDirectory) Then
+            MessageBox.Show($"The previous WinPE mount could not be released:{Environment.NewLine}{WinPeMountDirectory}{Environment.NewLine}{Environment.NewLine}Close processes using this folder, then try again.", "WinPE Workspace In Use", MessageBoxButton.OK, MessageBoxImage.Error)
+            Return False
+        End If
+        Return Await ResetWinPeRootAsync()
+    End Function
+
+    Private Async Function RetryWinPeMountAsync(bootWimPath As String) As Task(Of (ExitCode As Integer, StdOut As String, StdErr As String))
+        UpdateWinPEStatus("Retrying the WinPE mount...", "Cleaning stale mount resources before retrying.", displayAsCreation:=True)
+        Dim unmountArguments = $"/Unmount-Image /MountDir:""{WinPeMountDirectory}"" /Discard"
+        Await RunUnmountWithLockRecoveryAsync(WinPeMountDirectory, unmountArguments)
+        Await RunDismSimpleAsync("/Cleanup-Mountpoints")
+        Await Task.Delay(1000)
+        Directory.CreateDirectory(WinPeMountDirectory)
+        Return Await RunDismSimpleAsync($"/Mount-Image /ImageFile:""{bootWimPath}"" /Index:1 /MountDir:""{WinPeMountDirectory}""")
     End Function
 
     Private Function IsCopypeArchitectureAvailable(copypeScriptPath As String, archToken As String) As Boolean
@@ -2414,7 +2763,7 @@ Class MainWindow
             Return True
         End If
 
-        Dim componentsList = components.ToList()
+        Dim componentsList = NormalizeWinPeOptionalComponents(components)
 
         ' Save log inside the mounted WinPE image so it's committed with the image
         Dim logPath = GetLogFilePath(WinPeMountDirectory)
@@ -2478,6 +2827,12 @@ Class MainWindow
                 Dim langResult = Await RunDismSimpleAsync($"/Image:""{WinPeMountDirectory}"" /Add-Package /PackagePath:""" & satelliteCab & """")
                 Dim langStatus = If(langResult.ExitCode = 0, "SUCCESS", $"FAILED (Code: {langResult.ExitCode})")
                 WriteToLog(logPath, $"[{timestamp}] LANG: {_selectedWinPeLanguage}\{languageCabName} - {langStatus}")
+
+                If langResult.ExitCode <> 0 Then
+                    Dim details = If(String.IsNullOrWhiteSpace(langResult.StdErr), langResult.StdOut, langResult.StdErr)
+                    MessageBox.Show($"Failed to add the {trimmedName} language package:{Environment.NewLine}{details}", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
+                    Return False
+                End If
 
                 Await Task.Delay(SelectionModeSpinDelayMs)
             Else
@@ -3547,9 +3902,11 @@ Class MainWindow
         ShowWinPeWizardButtons(showNext:=True, showFinish:=False)
 
         If WimImagesListBox IsNot Nothing Then
+            Dim copypePath = LocateCopypeScript()
+            Dim availableArchitectures = _winPeArchitectures.Where(Function(arch) IsCopypeArchitectureAvailable(copypePath, MapToCopypeArchitecture(arch))).ToList()
             WimImagesListBox.SelectionMode = SelectionMode.Single
             WimImagesListBox.Items.Clear()
-            For Each arch In _winPeArchitectures
+            For Each arch In availableArchitectures
                 Dim item As New ListBoxItem With {
                     .Content = $"Architecture: {arch.ToUpperInvariant()}",
                     .Tag = arch
@@ -3557,6 +3914,12 @@ Class MainWindow
                 WimImagesListBox.Items.Add(item)
             Next
             WimImagesListBox.Visibility = Visibility.Visible
+
+            If availableArchitectures.Count = 0 Then
+                MessageBox.Show("The installed Windows ADK WinPE Add-on does not contain a supported architecture. Repair or reinstall the WinPE Add-on and try again.", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
+                ExitWinPeWizard()
+                Return
+            End If
         End If
 
         If Log_read_out IsNot Nothing Then
@@ -3782,8 +4145,7 @@ Class MainWindow
     End Sub
 
     Private Sub AddOptionalComponentSelection(componentName As String)
-        ' Allow duplicates - user controls order and can add same component multiple times if needed
-        If Log_read_out IsNot Nothing Then
+        If Log_read_out IsNot Nothing AndAlso Not Log_read_out.Items.Cast(Of Object)().Any(Function(item) String.Equals(TryCast(item, String), componentName, StringComparison.OrdinalIgnoreCase)) Then
             Log_read_out.Items.Add(componentName)
         End If
     End Sub
@@ -3955,12 +4317,13 @@ Class MainWindow
             Return False
         End If
 
-        Dim optionalComponents = _selectedOptionalComponents.ToList()
+        Dim optionalComponents = NormalizeWinPeOptionalComponents(_selectedOptionalComponents)
         Dim controlsLocked As Boolean = False
         Dim mountMounted As Boolean = False
         Dim shouldCommit As Boolean = False
         Dim operationSucceeded As Boolean = False
         Dim operationFailed As Boolean = False
+        Dim preserveFailedMount As Boolean = False
         Dim pendingException As Exception = Nothing
 
         Try
@@ -3976,9 +4339,17 @@ Class MainWindow
                 Return False
             End If
 
+            Dim validationError = ValidateWinPeBuildInputs(copypePath, archToken, optionalComponents)
+            If Not String.IsNullOrWhiteSpace(validationError) Then
+                UpdateWinPEStatus("WinPE preflight validation failed.", validationError, displayAsCreation:=True)
+                MessageBox.Show(validationError, "WinPE Preflight", MessageBoxButton.OK, MessageBoxImage.Error)
+                operationFailed = True
+                Return False
+            End If
+
             UpdateWinPEStatus($"Resetting WinPE workspace ({architecture.ToUpperInvariant()})...", displayAsCreation:=True)
 
-            Dim workspaceReady = Await ResetWinPeRootAsync()
+            Dim workspaceReady = Await PrepareWinPeWorkspaceAsync()
             If Not workspaceReady Then
                 UpdateWinPEStatus("Unable to reset the WinPE workspace. Close any open files and try again.", displayAsCreation:=True)
                 MessageBox.Show("Unable to reset the WinPE workspace. Close any open files under the WinPE folder and try again.", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
@@ -4012,9 +4383,9 @@ Class MainWindow
             End If
 
             Dim bootWimPath = Path.Combine(WinPeRootDirectory, "media", "sources", "boot.wim")
-            If Not File.Exists(bootWimPath) Then
+            If Not File.Exists(bootWimPath) OrElse New FileInfo(bootWimPath).Length = 0 Then
                 UpdateWinPEStatus("copype did not produce boot.wim. Verify your ADK installation.", displayAsCreation:=True)
-                MessageBox.Show("boot.wim was not created by copype.", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
+                MessageBox.Show("copype did not produce a readable, non-empty boot.wim.", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
                 operationFailed = True
                 Return False
             End If
@@ -4025,12 +4396,22 @@ Class MainWindow
             Try
                 Dim mountResult = Await RunDismSimpleAsync($"/Mount-Image /ImageFile:""{bootWimPath}"" /Index:1 /MountDir:""" & WinPeMountDirectory & """")
                 If mountResult.ExitCode <> 0 Then
-                    MessageBox.Show($"Failed to mount WinPE image:{Environment.NewLine}{mountResult.StdErr}", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
+                    mountResult = Await RetryWinPeMountAsync(bootWimPath)
+                End If
+                If mountResult.ExitCode <> 0 Then
+                    Dim mountDetails = If(String.IsNullOrWhiteSpace(mountResult.StdErr), mountResult.StdOut, mountResult.StdErr)
+                    MessageBox.Show($"Failed to mount WinPE image after cleanup and retry:{Environment.NewLine}{mountDetails}", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
                     operationFailed = True
                     Return False
                 End If
 
                 mountMounted = True
+                Dim mountedSystemPath = Path.Combine(WinPeMountDirectory, "Windows", "System32")
+                If Not Directory.Exists(mountedSystemPath) Then
+                    UpdateWinPEStatus("The mounted image failed validation.", $"Missing: {mountedSystemPath}", displayAsCreation:=True)
+                    operationFailed = True
+                    Exit Try
+                End If
 
                 If optionalComponents.Count > 0 Then
                     Dim ocSummary = If(optionalComponents.Count <= 5,
@@ -4063,20 +4444,31 @@ Class MainWindow
 
                 UpdateWinPEStatus("Finalizing WinPE image...", $"Committing changes to {WinPeRootDirectory}", displayAsCreation:=True)
                 shouldCommit = True
-                operationSucceeded = True
             Catch ex As Exception
                 pendingException = ex
             End Try
 
             If mountMounted Then
                 Dim unmountSwitch = If(shouldCommit, "/Commit", "/Discard")
-                Dim unmountResult = Await RunDismSimpleAsync($"/Unmount-Image /MountDir:""{WinPeMountDirectory}"" {unmountSwitch}")
+                Dim unmountArguments = $"/Unmount-Image /MountDir:""{WinPeMountDirectory}"" {unmountSwitch}"
+                Dim unmountResult = Await RunUnmountWithLockRecoveryAsync(WinPeMountDirectory, unmountArguments)
                 If unmountResult.ExitCode <> 0 Then
-                    MessageBox.Show($"Unmount failed:{Environment.NewLine}{unmountResult.StdErr}", "WinPE", MessageBoxButton.OK, MessageBoxImage.Warning)
+                    Dim unmountDetails = If(String.IsNullOrWhiteSpace(unmountResult.StdErr), unmountResult.StdOut, unmountResult.StdErr)
+                    MessageBox.Show($"WinPE could not be finalized and unmounted:{Environment.NewLine}{unmountDetails}{Environment.NewLine}{Environment.NewLine}The mount has been left available for recovery.", "WinPE", MessageBoxButton.OK, MessageBoxImage.Warning)
                     shouldCommit = False
+                    operationFailed = True
+                    preserveFailedMount = True
+                Else
+                    Await RunDismSimpleAsync("/Cleanup-Mountpoints")
+                    Await Task.Delay(500)
+                    If Directory.Exists(WinPeMountDirectory) AndAlso Not IsDirectoryEmpty(WinPeMountDirectory) Then
+                        MessageBox.Show($"DISM reported success, but the WinPE mount folder is still in use:{Environment.NewLine}{WinPeMountDirectory}", "WinPE Finalization", MessageBoxButton.OK, MessageBoxImage.Warning)
+                        operationFailed = True
+                        shouldCommit = False
+                    ElseIf shouldCommit Then
+                        operationSucceeded = True
+                    End If
                 End If
-
-                Await RunDismSimpleAsync(" /Cleanup-Mountpoints")
             End If
 
             If pendingException IsNot Nothing Then
@@ -4084,17 +4476,19 @@ Class MainWindow
             End If
 
             If Not shouldCommit OrElse Not operationSucceeded OrElse operationFailed Then
-                ' ✅ ROBUST ERROR RECOVERY: Cleanup mount directory before returning failure
-                Try
-                    Debug.WriteLine("WinPE creation failed - performing mount cleanup")
-                    If Directory.Exists(WinPeMountDirectory) AndAlso Not IsDirectoryEmpty(WinPeMountDirectory) Then
-                        Debug.WriteLine($"Forcing unmount of {WinPeMountDirectory}")
-                        Await RunDismSimpleAsync($"/Unmount-Image /MountDir:""{WinPeMountDirectory}"" /Discard")
-                    End If
-                    Await RunDismSimpleAsync(" /Cleanup-Mountpoints")
-                Catch ex As Exception
-                    Debug.WriteLine($"WinPE mount cleanup failed (non-fatal): {ex.Message}")
-                End Try
+                If Not preserveFailedMount Then
+                    Try
+                        Debug.WriteLine("WinPE creation failed - performing mount cleanup")
+                        If Directory.Exists(WinPeMountDirectory) AndAlso Not IsDirectoryEmpty(WinPeMountDirectory) Then
+                            Debug.WriteLine($"Forcing unmount of {WinPeMountDirectory}")
+                            Dim unmountArguments = $"/Unmount-Image /MountDir:""{WinPeMountDirectory}"" /Discard"
+                            Await RunUnmountWithLockRecoveryAsync(WinPeMountDirectory, unmountArguments)
+                        End If
+                        Await RunDismSimpleAsync(" /Cleanup-Mountpoints")
+                    Catch ex As Exception
+                        Debug.WriteLine($"WinPE mount cleanup failed (non-fatal): {ex.Message}")
+                    End Try
+                End If
 
                 Return False
             End If
@@ -4106,7 +4500,11 @@ Class MainWindow
                 .IncludesDeploymentScripts = _includeDeploymentScripts
             }
 
-            PersistLabPeManifest(manifest)
+            If Not PersistLabPeManifest(manifest) Then
+                MessageBox.Show($"WinPE was created, but its manifest could not be saved:{Environment.NewLine}{ManifestFilePath}", "WinPE", MessageBoxButton.OK, MessageBoxImage.Error)
+                operationFailed = True
+                Return False
+            End If
             UpdateWinPEStatus("WinPE image finalized.", $"Manifest updated at {ManifestFilePath}", displayAsCreation:=True)
             _labPeManifest = manifest
             UpdateWinPEUiState()
@@ -4645,9 +5043,9 @@ Class MainWindow
         Return sb.ToString().Trim()
     End Function
 
-    Private Sub PersistLabPeManifest(manifest As LabPeManifestInfo)
+    Private Function PersistLabPeManifest(manifest As LabPeManifestInfo) As Boolean
         If manifest Is Nothing Then
-            Return
+            Return False
         End If
 
         EnsureWinPeDirectories()
@@ -4656,10 +5054,12 @@ Class MainWindow
             Dim options As New JsonSerializerOptions With {.WriteIndented = True}
             Dim json = JsonSerializer.Serialize(manifest, options)
             File.WriteAllText(ManifestFilePath, json)
+            Return True
         Catch ex As Exception
             Debug.WriteLine("Unable to persist WinPE manifest: " & ex.Message)
+            Return False
         End Try
-    End Sub
+    End Function
 
     Private Sub RefreshLabPeManifest()
         If Not File.Exists(ManifestFilePath) Then
@@ -5272,7 +5672,7 @@ Class MainWindow
         _mountMonitorCts = New CancellationTokenSource()
         Dim monitorTask = MonitorUnmountDirAsync(mountPath, _mountMonitorCts.Token)
 
-        Dim result = Await RunDismSimpleAsync(unmountArgs)
+        Dim result = Await RunUnmountWithLockRecoveryAsync(mountPath, unmountArgs)
 
         _mountMonitorCts.Cancel()
         Try
@@ -5463,7 +5863,8 @@ Class MainWindow
         End If
 
         ' Finally, unmount and cleanup mountpoints
-        Await RunDismSimpleAsync($"/Unmount-Image /MountDir:""{mountPath}"" /Discard")
+        Dim unmountArguments = $"/Unmount-Image /MountDir:""{mountPath}"" /Discard"
+        Await RunUnmountWithLockRecoveryAsync(mountPath, unmountArguments)
         Await RunDismSimpleAsync(" /Cleanup-Mountpoints")
     End Function
 
@@ -5731,6 +6132,50 @@ Class MainWindow
             MessageBox.Show($"Error during system driver capture:{Environment.NewLine}{ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error)
             ResetMountProgressUi()
         End Try
+    End Function
+
+    <DllImport("kernel32.dll", CharSet:=CharSet.Unicode, SetLastError:=True, EntryPoint:="CreateFileW")>
+    Private Shared Function CreateFile(fileName As String,
+                                      desiredAccess As UInteger,
+                                      shareMode As UInteger,
+                                      securityAttributes As IntPtr,
+                                      creationDisposition As UInteger,
+                                      flagsAndAttributes As UInteger,
+                                      templateFile As IntPtr) As SafeFileHandle
+    End Function
+
+    <DllImport("rstrtmgr.dll", CharSet:=CharSet.Unicode)>
+    Private Shared Function RmStartSession(ByRef sessionHandle As UInteger, sessionFlags As Integer, sessionKey As StringBuilder) As Integer
+    End Function
+
+    <DllImport("rstrtmgr.dll", CharSet:=CharSet.Unicode)>
+    Private Shared Function RmRegisterResources(sessionHandle As UInteger,
+                                                fileCount As UInteger,
+                                                <MarshalAs(UnmanagedType.LPArray, ArraySubType:=UnmanagedType.LPWStr)> fileNames As String(),
+                                                applicationCount As UInteger,
+                                                applications As IntPtr,
+                                                serviceCount As UInteger,
+                                                serviceNames As IntPtr) As Integer
+    End Function
+
+    <DllImport("rstrtmgr.dll", EntryPoint:="RmGetList")>
+    Private Shared Function RmGetListCount(sessionHandle As UInteger,
+                                           ByRef processInfoNeeded As UInteger,
+                                           ByRef processInfoCount As UInteger,
+                                           processInfo As IntPtr,
+                                           ByRef rebootReasons As UInteger) As Integer
+    End Function
+
+    <DllImport("rstrtmgr.dll", EntryPoint:="RmGetList", CharSet:=CharSet.Unicode)>
+    Private Shared Function RmGetList(sessionHandle As UInteger,
+                                      ByRef processInfoNeeded As UInteger,
+                                      ByRef processInfoCount As UInteger,
+                                      <Out> processInfo As RestartManagerProcessInfo(),
+                                      ByRef rebootReasons As UInteger) As Integer
+    End Function
+
+    <DllImport("rstrtmgr.dll")>
+    Private Shared Function RmEndSession(sessionHandle As UInteger) As Integer
     End Function
 
     <DllImport("dwmapi.dll", PreserveSig:=True)>

@@ -16,6 +16,22 @@ All notable changes to DISM Lab are recorded here. Releases follow Semantic Vers
 
 - None.
 
+## 1.4.0 - 2026-12-08
+
+### New Features
+
+- Add a Windows Restart Manager fallback that identifies user applications holding mount resources, asks before stopping them, and retries failed DISM unmounts without third-party tools.
+
+### Bug Fixes
+
+- Harden WinPE creation with architecture-aware ADK discovery, preflight package and disk-space checks, stale-mount recovery, and a safe mount retry.
+- Install required optional-component dependencies in a deterministic order, prevent duplicate packages, and stop when a language package fails.
+- Verify `boot.wim`, the mounted image structure, commit/unmount completion, and manifest persistence before reporting success.
+
+### Other Changes
+
+- None.
+
 ## 1.3.1 - 2026-12-08
 
 ### New Features
