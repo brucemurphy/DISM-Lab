@@ -30,7 +30,9 @@ Friend NotInheritable Class GitHubUpdateService
     Private Const ExecutableName As String = "DISM Lab.exe"
     Private Const ReleaseAssetPrefix As String = "DISM-Lab-v"
     Private Shared ReadOnly LatestReleaseUri As New Uri($"https://api.github.com/repos/{RepositoryOwner}/{RepositoryName}/releases/latest")
+    Private Shared ReadOnly LatestReleasePageUri As New Uri($"https://github.com/{RepositoryOwner}/{RepositoryName}/releases/latest")
     Private Shared ReadOnly Client As HttpClient = CreateHttpClient()
+    Private Shared ReadOnly DownloadClient As HttpClient = CreateDownloadHttpClient()
 
     Public Function GetCurrentVersion() As SemanticVersion
         Dim assemblyVersion = Assembly.GetEntryAssembly()?.GetName().Version
@@ -45,6 +47,10 @@ Friend NotInheritable Class GitHubUpdateService
         Using response = Await Client.GetAsync(LatestReleaseUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             If response.StatusCode = HttpStatusCode.NotFound Then
                 Return Nothing
+            End If
+
+            If response.StatusCode = HttpStatusCode.Forbidden OrElse response.StatusCode = HttpStatusCode.TooManyRequests Then
+                Return Await CheckForUpdateFromLatestReleasePageAsync(cancellationToken)
             End If
 
             response.EnsureSuccessStatusCode()
@@ -84,6 +90,73 @@ Friend NotInheritable Class GitHubUpdateService
                     .PackageAsset = packageAsset,
                     .ChecksumAsset = checksumAsset
                 }
+            End Using
+        End Using
+    End Function
+
+    Private Async Function CheckForUpdateFromLatestReleasePageAsync(cancellationToken As System.Threading.CancellationToken) As Task(Of AvailableUpdate)
+        Using handler As New HttpClientHandler() With {.AllowAutoRedirect = False}
+            Using redirectClient As New HttpClient(handler) With {.Timeout = TimeSpan.FromSeconds(30)}
+                redirectClient.DefaultRequestHeaders.UserAgent.ParseAdd("DISM-Lab-Updater/1.0")
+                Using response = Await redirectClient.GetAsync(LatestReleasePageUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    If response.StatusCode <> HttpStatusCode.Redirect AndAlso
+                       response.StatusCode <> HttpStatusCode.MovedPermanently AndAlso
+                       response.StatusCode <> HttpStatusCode.TemporaryRedirect AndAlso
+                       CInt(response.StatusCode) <> 308 Then
+                        Throw Await CreateHttpExceptionAsync("resolve the latest release", response)
+                    End If
+
+                    Dim location = response.Headers.Location
+                    If location Is Nothing Then
+                        Throw New InvalidDataException("GitHub did not provide the latest release location.")
+                    End If
+
+                    If Not location.IsAbsoluteUri Then
+                        location = New Uri(LatestReleasePageUri, location)
+                    End If
+
+                    Dim tagMarker = "/releases/tag/"
+                    Dim markerIndex = location.AbsolutePath.IndexOf(tagMarker, StringComparison.OrdinalIgnoreCase)
+                    If markerIndex < 0 Then
+                        Throw New InvalidDataException("GitHub returned an invalid latest release location.")
+                    End If
+
+                    Dim tagName = Uri.UnescapeDataString(location.AbsolutePath.Substring(markerIndex + tagMarker.Length)).Trim("/"c)
+                    Dim latestVersion As SemanticVersion
+                    If Not SemanticVersion.TryParse(tagName, latestVersion) Then
+                        Throw New InvalidDataException($"The latest GitHub release tag '{tagName}' is not a supported semantic version.")
+                    End If
+
+                    Dim currentVersion = GetCurrentVersion()
+                    If latestVersion.CompareTo(currentVersion) <= 0 Then
+                        Return Nothing
+                    End If
+
+                    Dim packageName = $"{ReleaseAssetPrefix}{latestVersion}-win-x64.zip"
+                    Dim checksumName = packageName & ".sha256"
+                    Dim assetRoot = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases/download/{Uri.EscapeDataString(tagName)}/"
+                    Dim packageAsset As New GitHubReleaseAsset With {
+                        .Name = packageName,
+                        .DownloadUrl = assetRoot & Uri.EscapeDataString(packageName)
+                    }
+                    Dim checksumAsset As New GitHubReleaseAsset With {
+                        .Name = checksumName,
+                        .DownloadUrl = assetRoot & Uri.EscapeDataString(checksumName)
+                    }
+
+                    Return New AvailableUpdate With {
+                        .CurrentVersion = currentVersion,
+                        .LatestVersion = latestVersion,
+                        .Release = New GitHubRelease With {
+                            .TagName = tagName,
+                            .Name = $"DISM Lab {tagName}",
+                            .Body = "Release details are available on the DISM Lab GitHub Releases page.",
+                            .HtmlUrl = location.AbsoluteUri
+                        },
+                        .PackageAsset = packageAsset,
+                        .ChecksumAsset = checksumAsset
+                    }
+                End Using
             End Using
         End Using
     End Function
@@ -243,6 +316,14 @@ Friend NotInheritable Class GitHubUpdateService
         Return client
     End Function
 
+    Private Shared Function CreateDownloadHttpClient() As HttpClient
+        Dim client = New HttpClient() With {
+            .Timeout = TimeSpan.FromMinutes(15)
+        }
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("DISM-Lab-Updater/1.0")
+        Return client
+    End Function
+
     Private Shared Sub ValidateDownloadUri(downloadUrl As String)
         Dim uri As Uri = Nothing
         If Not Uri.TryCreate(downloadUrl, UriKind.Absolute, uri) OrElse
@@ -255,12 +336,46 @@ Friend NotInheritable Class GitHubUpdateService
     Private Shared Async Function DownloadFileAsync(downloadUrl As String,
                                                     destinationPath As String,
                                                     cancellationToken As System.Threading.CancellationToken) As Task
-        Using response = Await Client.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            response.EnsureSuccessStatusCode()
-            Using destination = New FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync:=True)
-                Await response.Content.CopyToAsync(destination, cancellationToken)
+        Const maxAttempts As Integer = 3
+
+        For attempt = 1 To maxAttempts
+            Using request As New HttpRequestMessage(HttpMethod.Get, downloadUrl)
+                request.Headers.CacheControl = New Headers.CacheControlHeaderValue With {.NoCache = True}
+                Using response = Await DownloadClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    If response.IsSuccessStatusCode Then
+                        Using destination = New FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync:=True)
+                            Await response.Content.CopyToAsync(destination, cancellationToken)
+                        End Using
+                        Return
+                    End If
+
+                    Dim retryable = response.StatusCode = HttpStatusCode.Forbidden OrElse
+                                    response.StatusCode = HttpStatusCode.RequestTimeout OrElse
+                                    response.StatusCode = HttpStatusCode.TooManyRequests OrElse
+                                    CInt(response.StatusCode) >= 500
+                    If Not retryable OrElse attempt = maxAttempts Then
+                        Throw Await CreateHttpExceptionAsync("download the update asset", response)
+                    End If
+                End Using
             End Using
-        End Using
+
+            Await Task.Delay(TimeSpan.FromSeconds(attempt * 2), cancellationToken)
+        Next
+
+        Throw New HttpRequestException("The update asset could not be downloaded after multiple attempts.")
+    End Function
+
+    Private Shared Async Function CreateHttpExceptionAsync(action As String, response As HttpResponseMessage) As Task(Of HttpRequestException)
+        Dim details = (Await response.Content.ReadAsStringAsync()).Trim()
+        If details.Length > 300 Then
+            details = details.Substring(0, 300)
+        End If
+
+        Dim message = $"GitHub could not {action} (HTTP {CInt(response.StatusCode)} {response.ReasonPhrase})."
+        If Not String.IsNullOrWhiteSpace(details) Then
+            message &= Environment.NewLine & details
+        End If
+        Return New HttpRequestException(message, Nothing, response.StatusCode)
     End Function
 
     Private Shared Async Function VerifyChecksumAsync(packagePath As String,

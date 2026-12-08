@@ -16,6 +16,22 @@ All notable changes to DISM Lab are recorded here. Releases follow Semantic Vers
 
 - None.
 
+## 1.3.1 - 2026-12-08
+
+### New Features
+
+- None.
+
+### Bug Fixes
+
+- Recover from GitHub API 403 and rate-limit responses by resolving the latest stable release through the public releases page.
+- Retry transient release-asset download failures with fresh, non-cached requests.
+- Include the HTTP status and GitHub response details when an update request ultimately fails.
+
+### Other Changes
+
+- Use a dedicated download client without GitHub API-only headers for release assets.
+
 ## 1.3.0 - 2026-12-07
 
 ### New Features
