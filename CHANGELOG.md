@@ -16,6 +16,20 @@ All notable changes to DISM Lab are recorded here. Releases follow Semantic Vers
 
 - None.
 
+## 1.3.0 - 2026-12-07
+
+### New Features
+
+- Add a **Build WIM from SWM** action that combines a matching split-image set into one integrity-checked, maximum-compression WIM file.
+
+### Bug Fixes
+
+- None.
+
+### Other Changes
+
+- Integrate the SWM build action with existing DISM activity, progress, and operation-locking behavior.
+
 ## 1.2.0 - 2026-09-25
 
 ### New Features

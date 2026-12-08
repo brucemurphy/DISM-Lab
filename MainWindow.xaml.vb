@@ -1400,6 +1400,7 @@ Class MainWindow
         If ApplyUpdatesButton IsNot Nothing Then ApplyUpdatesButton.IsEnabled = enabled
         If UnmountActionButton IsNot Nothing Then UnmountActionButton.IsEnabled = enabled
         If OpenMountFolderButton IsNot Nothing Then OpenMountFolderButton.IsEnabled = enabled
+        If BuildWimFromSwmButton IsNot Nothing Then BuildWimFromSwmButton.IsEnabled = enabled
     End Sub
 
     Private Sub EnterProcessBusyState()
@@ -2679,6 +2680,135 @@ Class MainWindow
         End Try
     End Sub
 
+    Private Async Sub BuildWimFromSwmButton_Click(sender As Object, e As RoutedEventArgs)
+        If _operationInProgress Then
+            MessageBox.Show("Please wait for the current operation to complete.", "Operation In Progress", MessageBoxButton.OK, MessageBoxImage.Information)
+            Return
+        End If
+
+        Dim sourceDialog As New OpenFileDialog() With {
+            .Filter = "Split Windows Images (*.swm)|*.swm",
+            .Title = "Select the First SWM Segment",
+            .CheckFileExists = True,
+            .Multiselect = False
+        }
+
+        If sourceDialog.ShowDialog() <> True Then
+            Return
+        End If
+
+        Dim sourcePath = sourceDialog.FileName
+        Dim sourceDirectory = Path.GetDirectoryName(sourcePath)
+        Dim sourceName = Path.GetFileNameWithoutExtension(sourcePath)
+        If String.IsNullOrWhiteSpace(sourceDirectory) OrElse String.IsNullOrWhiteSpace(sourceName) Then
+            MessageBox.Show("The selected SWM path is invalid.", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Error)
+            Return
+        End If
+
+        Dim swmPattern = sourceName & "*.swm"
+        Dim swmFiles As String()
+        Try
+            swmFiles = Directory.GetFiles(sourceDirectory, swmPattern, SearchOption.TopDirectoryOnly)
+        Catch ex As Exception
+            MessageBox.Show($"Unable to inspect the SWM folder:{Environment.NewLine}{ex.Message}", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Error)
+            Return
+        End Try
+
+        If swmFiles.Length < 2 Then
+            MessageBox.Show("A matching split image set was not found. Select the first SWM segment, such as install.swm, so the app can include install*.swm.", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Warning)
+            Return
+        End If
+
+        Dim destinationDialog As New SaveFileDialog() With {
+            .Filter = "WIM Images (*.wim)|*.wim",
+            .Title = "Save Combined WIM",
+            .InitialDirectory = sourceDirectory,
+            .FileName = sourceName & ".wim",
+            .DefaultExt = "wim",
+            .AddExtension = True,
+            .OverwritePrompt = True
+        }
+
+        If destinationDialog.ShowDialog() <> True Then
+            Return
+        End If
+
+        DisableAllControls()
+        Try
+            Await BuildWimFromSwmAsync(sourcePath, Path.Combine(sourceDirectory, swmPattern), swmFiles, destinationDialog.FileName)
+        Finally
+            EnableAllControls()
+        End Try
+    End Sub
+
+    Private Async Function BuildWimFromSwmAsync(sourcePath As String,
+                                                swmPatternPath As String,
+                                                swmFiles As String(),
+                                                destinationPath As String) As Task
+        If Not IsAdministrator() Then
+            MessageBox.Show("Administrator privileges are required to build a WIM image.", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Warning)
+            Return
+        End If
+
+        If File.Exists(destinationPath) Then
+            Try
+                File.Delete(destinationPath)
+            Catch ex As Exception
+                MessageBox.Show($"The existing destination file could not be replaced:{Environment.NewLine}{ex.Message}", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Error)
+                Return
+            End Try
+        End If
+
+        Try
+            _expectedMountSizeBytes = swmFiles.Sum(Function(filePath) New FileInfo(filePath).Length)
+        Catch ex As Exception
+            MessageBox.Show($"Unable to read the SWM image sizes:{Environment.NewLine}{ex.Message}", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Error)
+            Return
+        End Try
+
+        PrepareExportProgressUi()
+        If MountSizeProgressTextDetail IsNot Nothing Then
+            MountSizeProgressTextDetail.Text = $"Combining {swmFiles.Length} SWM files..."
+        End If
+
+        _mountMonitorCts = New CancellationTokenSource()
+        Dim monitorTask = MonitorExportProgressAsync(destinationPath, _mountMonitorCts.Token)
+        Dim args = $"/Export-Image /SourceImageFile:""{sourcePath}"" /SWMFile:""{swmPatternPath}"" /SourceIndex:1 /DestinationImageFile:""{destinationPath}"" /Compress:max /CheckIntegrity"
+        ShowMountDebugInfo(args)
+
+        Dim result = Await RunDismSimpleAsync(args)
+
+        _mountMonitorCts.Cancel()
+        Try
+            Await Task.WhenAny(monitorTask, Task.Delay(MonitorCancellationTimeoutMs))
+        Catch ex As OperationCanceledException
+        End Try
+
+        If result.ExitCode <> 0 Then
+            Dim details = If(String.IsNullOrWhiteSpace(result.StdErr), result.StdOut, result.StdErr)
+            MessageBox.Show($"WIM build failed (code {result.ExitCode}):{Environment.NewLine}{details}", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Error)
+            ResetMountProgressUi()
+            Return
+        End If
+
+        If MountSizeProgressText IsNot Nothing Then
+            MountSizeProgressText.Text = "100%"
+            MountSizeProgressText.Foreground = New SolidColorBrush(Colors.LimeGreen)
+        End If
+        If MountSizeProgressTextDetail IsNot Nothing Then
+            MountSizeProgressTextDetail.Text = "WIM build complete"
+        End If
+
+        Await Task.Delay(SuccessDisplayDelayMs)
+
+        If MountSizeProgressText IsNot Nothing Then
+            MountSizeProgressText.Foreground = New SolidColorBrush(Color.FromRgb(&HCC, &HCC, &HCC))
+        End If
+        ResetMountProgressUi()
+
+        MessageBox.Show($"The combined WIM was created successfully:{Environment.NewLine}{destinationPath}", "Build WIM", MessageBoxButton.OK, MessageBoxImage.Information)
+    End Function
+
     Private Async Function ExportSelectedImageAsync() As Task
         If Not IsAdministrator() Then
             MessageBox.Show("Administrator privileges required.", "DISM", MessageBoxButton.OK, MessageBoxImage.Warning)
@@ -3607,7 +3737,7 @@ Class MainWindow
             AddDriversButton, ApplyUpdatesButton, OpenMountFolderButton, SelectAllDriversButton,
             StartDriverProcessButton, CancelDriverProcessButton, SelectAllUpdatesButton,
             StartUpdateProcessButton, CancelUpdateProcessButton, DeleteEntryButton,
-            _CreateWinPE, _CreateWinPE_Copy, ClearButton, CreateUsbButton,
+            _CreateWinPE, _CreateWinPE_Copy, ClearButton, CreateUsbButton, BuildWimFromSwmButton,
             WinPELanguageComboBox, WinPELanguageLabel
         }
 

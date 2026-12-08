@@ -437,7 +437,7 @@
                                     HorizontalContentAlignment="Center"
                                     VerticalContentAlignment="Center"/>
                                 <TextBlock x:Name="WinPEStatusText"
-                                       Margin="0,8,0,0"
+                                       Margin="0,4,0,0"
                                        Foreground="#FF32CD32"
                                        Visibility="Collapsed"
                                        TextAlignment="Center"
@@ -445,13 +445,34 @@
                                 <Button x:Name="CreateUsbButton"
                                     Content="Create USB"
                                     Click="CreateUsbButton_Click"
-                                    Style="{StaticResource RoundedButtonStyle}"
-                                    Margin="0,8,0,0"
+                                     Style="{StaticResource RoundedButtonStyle}"
+                                     Margin="0,4,0,0"
                                     Height="30"
                                     UseLayoutRounding="True"
                                     HorizontalContentAlignment="Center"
                                     VerticalContentAlignment="Center"
                                     Visibility="Collapsed"/>
+                                <Button x:Name="BuildWimFromSwmButton"
+                                    Content="Build WIM from SWM"
+                                    Click="BuildWimFromSwmButton_Click"
+                                    Style="{StaticResource RoundedButtonStyle}"
+                                    Margin="0,4,0,0"
+                                    Height="30"
+                                    ToolTip="Combine a split SWM image set into a single WIM file"/>
+                                <Button x:Name="CaptureSystemDriversButton"
+                                    Content="Capture System Drivers"
+                                    Click="CaptureSystemDriversButton_Click"
+                                    Style="{StaticResource RoundedButtonStyle}"
+                                    Margin="0,4,0,0"
+                                    Height="30"
+                                    ToolTip="Export all drivers from the running system"/>
+                                <Button x:Name="ClearButton"
+                                    Content="Clear"
+                                    Click="ClearButton_Click"
+                                    Style="{StaticResource RoundedButtonStyle}"
+                                    Margin="0,4,0,0"
+                                    Height="30"
+                                    ToolTip="Clear current image selection"/>
                             </StackPanel>
                             <Border x:Name="CurrentImageCard"
                                     Margin="10,68,10,0"
@@ -500,26 +521,6 @@
                                 </StackPanel>
                             </Border>
                             <Label Content="WinPE" HorizontalAlignment="Left" Margin="10,305,0,0" Width="140" Foreground="#FFE2E2E2" VerticalAlignment="Top" Height="26"/>
-                            <Button x:Name="CaptureSystemDriversButton"
-        Content="Capture System Drivers"
-        Click="CaptureSystemDriversButton_Click"
-        Style="{StaticResource RoundedButtonStyle}"
-        Margin="10,460,10,0"
-        Height="30"
-        Width="195"
-        HorizontalAlignment="Center"
-        VerticalAlignment="Top"
-        ToolTip="Export all drivers from the running system"/>
-                            <Button x:Name="ClearButton"
-        Content="Clear"
-        Click="ClearButton_Click"
-        Style="{StaticResource RoundedButtonStyle}"
-        Margin="10,495,10,0"
-        Height="30"
-        Width="195"
-        HorizontalAlignment="Center"
-        VerticalAlignment="Top"
-        ToolTip="Clear current image selection"/>
                             <Button x:Name="_CreateWinPE_Copy"
                             Content="Create WinVOS"
                             Click="CreateWinPE_Click"

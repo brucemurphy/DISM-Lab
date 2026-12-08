@@ -27,6 +27,7 @@ Accepted updates are downloaded over HTTPS, verified against the release's SHA-2
 - **Mount Images** - Mount a Windows image to your computer so you can modify it, with live progress tracking showing how much data has been copied
 - **Unmount Images** - Safely unmount images with the option to save or discard your changes
 - **Export Images** - Extract specific Windows versions from a WIM or ESD file into a new standalone WIM file
+- **Build WIM from SWM** - Select the first file in a split SWM set and combine the matching segments into one compressed, integrity-checked WIM file
 
 ### Managing Drivers
 - **Add Drivers to Images** - Select a folder containing driver files and add them to your Windows image - great for pre-loading hardware drivers
